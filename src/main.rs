@@ -51,8 +51,10 @@ enum Command {
         #[arg(long, conflicts_with = "ids_only")]
         tree: bool,
     },
-    /// Authenticate via gcloud ADC with Google Ads API scope
+    /// Authenticate via OAuth2 browser flow
     Login,
+    /// Remove saved OAuth2 credentials
+    Logout,
     /// Diagnose local auth/config/API reachability
     Doctor,
     /// Save/show default customer ID used by commands when `--customer-id` is omitted
@@ -237,6 +239,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
         None | Some(Command::Serve) => run_mcp().await,
         Some(Command::Login) => run_login().await,
+        Some(Command::Logout) => run_logout(),
         Some(Command::Customers { ids_only, tree }) => run_customers(ids_only, tree).await,
         Some(Command::Doctor) => run_doctor().await,
         Some(Command::Use { customer_id }) => run_use(customer_id),
@@ -315,32 +318,216 @@ async fn run_mcp() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn run_login() -> Result<(), Box<dyn std::error::Error>> {
-    let scopes = &[
-        "openid",
-        "https://www.googleapis.com/auth/userinfo.email",
-        "https://www.googleapis.com/auth/cloud-platform",
-        "https://www.googleapis.com/auth/adwords",
-    ];
+    let client_id = resolve_env_or_profile("GOOGLE_ADS_CLIENT_ID", profile::load_client_id)
+        .ok_or("OAuth2 client ID not configured.\n  Set GOOGLE_ADS_CLIENT_ID or run `gads config set client-id <ID>`")?;
+    let client_secret =
+        resolve_env_or_profile("GOOGLE_ADS_CLIENT_SECRET", profile::load_client_secret)
+            .ok_or("OAuth2 client secret not configured.\n  Set GOOGLE_ADS_CLIENT_SECRET or run `gads config set client-secret <SECRET>`")?;
 
-    let mut cmd = tokio::process::Command::new("gcloud");
-    cmd.arg("auth")
-        .arg("application-default")
-        .arg("login")
-        .arg("--scopes")
-        .arg(scopes.join(","));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let redirect_uri = format!("http://127.0.0.1:{port}");
 
-    let status = cmd.status().await.map_err(|e| {
-        format!("failed to run gcloud: {e}\nMake sure gcloud CLI is installed and in PATH.")
-    })?;
+    let state = generate_random_hex(16)?;
 
-    if !status.success() {
-        return Err(format!("gcloud exited with {status}").into());
+    let auth_url = format!(
+        "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope={}&state={}&access_type=offline&prompt=consent",
+        percent_encode(&client_id),
+        percent_encode(&redirect_uri),
+        percent_encode(auth::ADS_SCOPE),
+        percent_encode(&state),
+    );
+
+    println!("Opening browser for authentication...");
+    println!("If the browser didn't open, visit:");
+    println!("  {auth_url}");
+    open_browser(&auth_url);
+
+    let (code, received_state) = wait_for_oauth_callback(&listener).await?;
+
+    if received_state != state {
+        return Err("OAuth2 state mismatch — possible CSRF attack. Try again.".into());
     }
 
+    let http = reqwest::Client::new();
+    let resp = http
+        .post("https://oauth2.googleapis.com/token")
+        .form(&[
+            ("code", code.as_str()),
+            ("client_id", client_id.as_str()),
+            ("client_secret", client_secret.as_str()),
+            ("redirect_uri", redirect_uri.as_str()),
+            ("grant_type", "authorization_code"),
+        ])
+        .send()
+        .await?;
+
+    if !resp.status().is_success() {
+        let body = resp.text().await?;
+        return Err(format!("Token exchange failed: {body}").into());
+    }
+
+    let json: Value = resp.json().await?;
+    let refresh_token = json["refresh_token"]
+        .as_str()
+        .ok_or("No refresh_token in response. Ensure prompt=consent is set.")?;
+
+    let path = profile::save_refresh_token(refresh_token)?;
     println!();
-    println!("ADC credentials saved with Google Ads scope.");
+    println!("Authentication successful!");
+    println!("Credentials saved to {}", path.display());
     println!("Run `gads doctor` to verify connectivity.");
     Ok(())
+}
+
+fn run_logout() -> Result<(), Box<dyn std::error::Error>> {
+    if profile::delete_credentials()? {
+        println!("Credentials removed.");
+    } else {
+        println!("No credentials found.");
+    }
+    Ok(())
+}
+
+async fn wait_for_oauth_callback(
+    listener: &tokio::net::TcpListener,
+) -> Result<(String, String), Box<dyn std::error::Error>> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (mut stream, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        listener.accept(),
+    )
+    .await
+    .map_err(|_| "Authentication timed out (120s). Try again.")??;
+
+    let mut buf = vec![0u8; 4096];
+    let n = stream.read(&mut buf).await?;
+    let request = String::from_utf8_lossy(&buf[..n]);
+
+    let first_line = request.lines().next().ok_or("empty callback request")?;
+    let path = first_line
+        .split_whitespace()
+        .nth(1)
+        .ok_or("invalid callback request")?;
+    let query = path.split('?').nth(1).ok_or("no query string in callback")?;
+
+    let mut code = None;
+    let mut state = None;
+    let mut error = None;
+    for param in query.split('&') {
+        let mut kv = param.splitn(2, '=');
+        match (kv.next(), kv.next()) {
+            (Some("code"), Some(v)) => code = Some(percent_decode(v)),
+            (Some("state"), Some(v)) => state = Some(percent_decode(v)),
+            (Some("error"), Some(v)) => error = Some(percent_decode(v)),
+            _ => {}
+        }
+    }
+
+    let html = if error.is_some() {
+        "<html><body><h2>Authentication failed.</h2><p>You can close this tab.</p></body></html>"
+    } else {
+        "<html><body><h2>Authentication successful!</h2><p>You can close this tab.</p></body></html>"
+    };
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{html}",
+        html.len()
+    );
+    let _ = stream.write_all(response.as_bytes()).await;
+
+    if let Some(error) = error {
+        return Err(format!("Authentication denied: {error}").into());
+    }
+
+    let code = code.ok_or("missing 'code' in callback")?;
+    let state = state.ok_or("missing 'state' in callback")?;
+    Ok((code, state))
+}
+
+fn resolve_env_or_profile(
+    env_key: &str,
+    load_fn: fn() -> std::io::Result<Option<String>>,
+) -> Option<String> {
+    std::env::var(env_key)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| v.trim().to_owned())
+        .or_else(|| load_fn().ok().flatten())
+}
+
+fn percent_encode(input: &str) -> String {
+    let mut encoded = String::with_capacity(input.len() * 3);
+    for b in input.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(b as char);
+            }
+            _ => {
+                let _ = write!(encoded, "%{b:02X}");
+            }
+        }
+    }
+    encoded
+}
+
+fn percent_decode(input: &str) -> String {
+    let mut result = String::with_capacity(input.len());
+    let mut bytes = input.bytes();
+    while let Some(b) = bytes.next() {
+        if b == b'%' {
+            let hi = bytes.next().and_then(|c| char::from(c).to_digit(16));
+            let lo = bytes.next().and_then(|c| char::from(c).to_digit(16));
+            if let (Some(h), Some(l)) = (hi, lo) {
+                result.push((h * 16 + l) as u8 as char);
+            }
+        } else if b == b'+' {
+            result.push(' ');
+        } else {
+            result.push(b as char);
+        }
+    }
+    result
+}
+
+fn generate_random_hex(len: usize) -> Result<String, Box<dyn std::error::Error>> {
+    let mut buf = vec![0u8; len];
+    fill_random_bytes(&mut buf)?;
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+#[cfg(unix)]
+fn fill_random_bytes(buf: &mut [u8]) -> std::io::Result<()> {
+    use std::io::Read;
+    std::fs::File::open("/dev/urandom")?.read_exact(buf)
+}
+
+#[cfg(not(unix))]
+fn fill_random_bytes(buf: &mut [u8]) -> std::io::Result<()> {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let mut offset = 0;
+    while offset < buf.len() {
+        let s = RandomState::new();
+        let mut h = s.build_hasher();
+        h.write_usize(offset);
+        let bytes = h.finish().to_ne_bytes();
+        let copy_len = (buf.len() - offset).min(bytes.len());
+        buf[offset..offset + copy_len].copy_from_slice(&bytes[..copy_len]);
+        offset += copy_len;
+    }
+    Ok(())
+}
+
+fn open_browser(url: &str) {
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(target_os = "linux")]
+    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("cmd")
+        .args(["/c", "start", "", url])
+        .spawn();
 }
 
 struct CustomerSummary {
@@ -632,6 +819,42 @@ async fn run_doctor() -> Result<(), Box<dyn std::error::Error>> {
     let mut has_fail = false;
     let mut needs_quota_hint = false;
 
+    match resolve_env_or_profile("GOOGLE_ADS_CLIENT_ID", profile::load_client_id) {
+        Some(_) => doctor_line(DoctorStatus::Ok, "client id", "configured"),
+        None => {
+            has_fail = true;
+            doctor_line(
+                DoctorStatus::Fail,
+                "client id",
+                "missing (`gads config set client-id <ID>`)",
+            );
+        }
+    }
+
+    match resolve_env_or_profile("GOOGLE_ADS_CLIENT_SECRET", profile::load_client_secret) {
+        Some(_) => doctor_line(DoctorStatus::Ok, "client secret", "configured"),
+        None => {
+            has_fail = true;
+            doctor_line(
+                DoctorStatus::Fail,
+                "client secret",
+                "missing (`gads config set client-secret <SECRET>`)",
+            );
+        }
+    }
+
+    match profile::load_refresh_token() {
+        Ok(Some(_)) => doctor_line(DoctorStatus::Ok, "credentials", "logged in"),
+        _ => {
+            has_fail = true;
+            doctor_line(
+                DoctorStatus::Fail,
+                "credentials",
+                "not logged in (`gads login`)",
+            );
+        }
+    }
+
     match std::env::var("GOOGLE_ADS_DEVELOPER_TOKEN") {
         Ok(v) if !v.trim().is_empty() => {
             doctor_line(
@@ -812,7 +1035,7 @@ async fn run_doctor() -> Result<(), Box<dyn std::error::Error>> {
     if needs_quota_hint {
         println!();
         println!("Hint:");
-        println!("  gcloud auth application-default set-quota-project <PROJECT_ID>");
+        println!("  gads config set quota-project <PROJECT_ID>");
         println!("  export GOOGLE_CLOUD_QUOTA_PROJECT=<PROJECT_ID>");
     }
 
@@ -847,32 +1070,11 @@ fn detect_quota_project_source() -> Option<(String, String)> {
         }
     }
 
-    if let Ok(adc_path) = std::env::var("GOOGLE_APPLICATION_CREDENTIALS") {
-        let trimmed = adc_path.trim();
-        if !trimmed.is_empty() {
-            let path = PathBuf::from(trimmed);
-            if let Some(project_id) = read_quota_project_id(&path) {
-                return Some((project_id, format!("adc:{}", path.display())));
-            }
-        }
+    if let Ok(Some(id)) = profile::load_quota_project_id() {
+        return Some((id, "profile".to_owned()));
     }
 
-    let home = std::env::var("HOME").ok()?;
-    let default_adc_path =
-        PathBuf::from(home).join(".config/gcloud/application_default_credentials.json");
-    read_quota_project_id(&default_adc_path)
-        .map(|project_id| (project_id, format!("adc:{}", default_adc_path.display())))
-}
-
-fn read_quota_project_id(path: &PathBuf) -> Option<String> {
-    let content = std::fs::read_to_string(path).ok()?;
-    let json: Value = serde_json::from_str(&content).ok()?;
-    let quota_project_id = json.get("quota_project_id")?.as_str()?.trim();
-    if quota_project_id.is_empty() {
-        None
-    } else {
-        Some(quota_project_id.to_owned())
-    }
+    None
 }
 
 async fn inspect_customer(client: &GoogleAdsClient, customer_id: &str) -> CustomerSummary {
@@ -965,9 +1167,20 @@ fn run_config(command: ConfigCommand) -> Result<(), Box<dyn std::error::Error>> 
                     }
                     profile::save_login_customer_id(id)?
                 }
+                "client-id" => {
+                    let id = value.ok_or("value is required for client-id")?;
+                    profile::save_client_id(&id)?
+                }
+                "client-secret" => {
+                    let secret = value.ok_or("value is required for client-secret")?;
+                    profile::save_client_secret(&secret)?
+                }
+                "quota-project" => {
+                    profile::save_quota_project_id(value.as_deref())?
+                }
                 other => {
                     return Err(format!(
-                        "unknown config key '{other}'. Valid keys: developer-token, login-customer-id"
+                        "unknown config key '{other}'. Valid keys: developer-token, login-customer-id, client-id, client-secret, quota-project"
                     )
                     .into());
                 }
@@ -982,13 +1195,24 @@ fn run_config(command: ConfigCommand) -> Result<(), Box<dyn std::error::Error>> 
             let dev_token = profile::load_developer_token()?;
             let login_id = profile::load_login_customer_id()?;
             let customer_id = profile::load_customer_id()?;
+            let client_id = profile::load_client_id()?;
+            let client_secret = profile::load_client_secret()?;
+            let quota_project = profile::load_quota_project_id()?;
+            let logged_in = profile::load_refresh_token()?.is_some();
 
+            println!("client-id:          {}", client_id.as_deref().unwrap_or("(not set)"));
+            println!("client-secret:      {}", match &client_secret {
+                Some(s) => mask_secret(s),
+                None => "(not set)".to_owned(),
+            });
             println!("developer-token:    {}", match &dev_token {
                 Some(t) => mask_secret(t),
                 None => "(not set)".to_owned(),
             });
             println!("login-customer-id:  {}", login_id.as_deref().unwrap_or("(not set)"));
             println!("customer-id:        {}", customer_id.as_deref().unwrap_or("(not set)"));
+            println!("quota-project:      {}", quota_project.as_deref().unwrap_or("(not set)"));
+            println!("logged-in:          {}", if logged_in { "yes" } else { "no" });
         }
     }
     Ok(())

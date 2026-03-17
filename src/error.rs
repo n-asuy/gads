@@ -7,7 +7,7 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 pub enum GoogleAdsError {
     #[error("authentication failed: {0}")]
-    Auth(#[from] gcp_auth::Error),
+    Auth(String),
 
     #[error("HTTP request failed: {0}")]
     Http(#[from] reqwest::Error),
@@ -166,7 +166,7 @@ fn hint_for_error(code: Option<&str>, message: Option<&str>) -> Option<&'static 
         .contains("requires a quota project")
     {
         return Some(
-            "Run `gcloud auth application-default set-quota-project <PROJECT_ID>` or set GOOGLE_CLOUD_QUOTA_PROJECT.",
+            "Run `gads config set quota-project <PROJECT_ID>` or set GOOGLE_CLOUD_QUOTA_PROJECT.",
         );
     }
 

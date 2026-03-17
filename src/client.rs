@@ -1,6 +1,5 @@
 use reqwest::Client;
 use serde_json::Value;
-use std::path::{Path, PathBuf};
 
 use crate::auth::AuthProvider;
 use crate::error::GoogleAdsError;
@@ -35,7 +34,10 @@ impl GoogleAdsClient {
         };
         let quota_project_id = resolve_quota_project_id();
 
-        let auth = AuthProvider::new().await?;
+        let client_id = resolve_client_id()?;
+        let client_secret = resolve_client_secret()?;
+        let refresh_token = resolve_refresh_token()?;
+        let auth = AuthProvider::new(client_id, client_secret, refresh_token);
 
         let http = Client::builder()
             .user_agent("gads/0.1.0")
@@ -220,6 +222,45 @@ fn resolve_login_customer_id() -> Result<Option<String>, GoogleAdsError> {
     Ok(None)
 }
 
+fn resolve_client_id() -> Result<String, GoogleAdsError> {
+    if let Ok(value) = std::env::var("GOOGLE_ADS_CLIENT_ID") {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_owned());
+        }
+    }
+    if let Ok(Some(id)) = profile::load_client_id() {
+        return Ok(id);
+    }
+    Err(GoogleAdsError::MissingEnvVar(
+        "GOOGLE_ADS_CLIENT_ID (or set via `gads config set client-id <ID>`)".into(),
+    ))
+}
+
+fn resolve_client_secret() -> Result<String, GoogleAdsError> {
+    if let Ok(value) = std::env::var("GOOGLE_ADS_CLIENT_SECRET") {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_owned());
+        }
+    }
+    if let Ok(Some(secret)) = profile::load_client_secret() {
+        return Ok(secret);
+    }
+    Err(GoogleAdsError::MissingEnvVar(
+        "GOOGLE_ADS_CLIENT_SECRET (or set via `gads config set client-secret <SECRET>`)".into(),
+    ))
+}
+
+fn resolve_refresh_token() -> Result<String, GoogleAdsError> {
+    if let Ok(Some(token)) = profile::load_refresh_token() {
+        return Ok(token);
+    }
+    Err(GoogleAdsError::Auth(
+        "not logged in. Run `gads login` first.".into(),
+    ))
+}
+
 fn resolve_quota_project_id() -> Option<String> {
     for key in ["GOOGLE_CLOUD_QUOTA_PROJECT", "GOOGLE_CLOUD_PROJECT"] {
         if let Ok(value) = std::env::var(key) {
@@ -230,25 +271,5 @@ fn resolve_quota_project_id() -> Option<String> {
         }
     }
 
-    if let Ok(adc_path) = std::env::var("GOOGLE_APPLICATION_CREDENTIALS") {
-        if let Some(quota_project_id) = read_quota_project_id(Path::new(&adc_path)) {
-            return Some(quota_project_id);
-        }
-    }
-
-    let home = std::env::var("HOME").ok()?;
-    let default_adc_path: PathBuf =
-        PathBuf::from(home).join(".config/gcloud/application_default_credentials.json");
-    read_quota_project_id(&default_adc_path)
-}
-
-fn read_quota_project_id(path: &Path) -> Option<String> {
-    let content = std::fs::read_to_string(path).ok()?;
-    let json: Value = serde_json::from_str(&content).ok()?;
-    let quota_project_id = json.get("quota_project_id")?.as_str()?.trim();
-    if quota_project_id.is_empty() {
-        None
-    } else {
-        Some(quota_project_id.to_owned())
-    }
+    profile::load_quota_project_id().ok().flatten()
 }

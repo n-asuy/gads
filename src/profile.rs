@@ -9,6 +9,14 @@ struct Profile {
     customer_id: Option<String>,
     developer_token: Option<String>,
     login_customer_id: Option<String>,
+    client_id: Option<String>,
+    client_secret: Option<String>,
+    quota_project_id: Option<String>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Credentials {
+    refresh_token: Option<String>,
 }
 
 pub fn load_customer_id() -> io::Result<Option<String>> {
@@ -37,6 +45,86 @@ pub fn save_developer_token(token: &str) -> io::Result<PathBuf> {
 
 pub fn save_login_customer_id(id: Option<&str>) -> io::Result<PathBuf> {
     update_profile(|p| p.login_customer_id = id.map(|s| s.to_owned()))
+}
+
+pub fn load_client_id() -> io::Result<Option<String>> {
+    Ok(load_profile()?.client_id.filter(|v| !v.trim().is_empty()))
+}
+
+pub fn load_client_secret() -> io::Result<Option<String>> {
+    Ok(load_profile()?
+        .client_secret
+        .filter(|v| !v.trim().is_empty()))
+}
+
+pub fn load_quota_project_id() -> io::Result<Option<String>> {
+    Ok(load_profile()?
+        .quota_project_id
+        .filter(|v| !v.trim().is_empty()))
+}
+
+pub fn save_client_id(id: &str) -> io::Result<PathBuf> {
+    update_profile(|p| p.client_id = Some(id.to_owned()))
+}
+
+pub fn save_client_secret(secret: &str) -> io::Result<PathBuf> {
+    update_profile(|p| p.client_secret = Some(secret.to_owned()))
+}
+
+pub fn save_quota_project_id(id: Option<&str>) -> io::Result<PathBuf> {
+    update_profile(|p| p.quota_project_id = id.map(|s| s.to_owned()))
+}
+
+pub fn load_refresh_token() -> io::Result<Option<String>> {
+    let path = credentials_path()?;
+    if !path.exists() {
+        return Ok(None);
+    }
+    let content = fs::read_to_string(path)?;
+    let creds: Credentials = serde_json::from_str(&content).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("failed to parse gads credentials: {e}"),
+        )
+    })?;
+    Ok(creds.refresh_token.filter(|v| !v.trim().is_empty()))
+}
+
+pub fn save_refresh_token(token: &str) -> io::Result<PathBuf> {
+    let path = credentials_path()?;
+    let creds = Credentials {
+        refresh_token: Some(token.to_owned()),
+    };
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let content = serde_json::to_string_pretty(&creds).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("failed to serialize credentials: {e}"),
+        )
+    })?;
+    fs::write(&path, format!("{content}\n"))?;
+    set_owner_only_permissions(&path)?;
+    Ok(path)
+}
+
+pub fn delete_credentials() -> io::Result<bool> {
+    let path = credentials_path()?;
+    if path.exists() {
+        fs::remove_file(path)?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+fn credentials_path() -> io::Result<PathBuf> {
+    let profile = profile_path()?;
+    Ok(profile
+        .parent()
+        .expect("profile_path has parent")
+        .join("credentials.json"))
 }
 
 fn load_profile() -> io::Result<Profile> {
