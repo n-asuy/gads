@@ -3,6 +3,7 @@ mod client;
 mod error;
 mod format;
 mod ids;
+mod keyword;
 mod profile;
 mod query;
 mod server;
@@ -101,6 +102,36 @@ enum Command {
         /// Maximum number of rows
         #[arg(short, long, default_value_t = 200)]
         limit: u32,
+    },
+    /// Generate keyword ideas with search volume (Keyword Planner)
+    #[command(name = "keyword-ideas")]
+    KeywordIdeas {
+        #[command(flatten)]
+        target: TargetArgs,
+        /// Seed keyword (repeatable). Example: --keyword "ai video" --keyword "video editor"
+        #[arg(long = "keyword", value_name = "TEXT")]
+        keywords: Vec<String>,
+        /// Seed URL/page to derive keywords from (optional; combinable with --keyword)
+        #[arg(long)]
+        url: Option<String>,
+        /// Language: criterion ID or resource name (e.g. 1000 or languageConstants/1000). 1005 = Japanese.
+        #[arg(long, value_parser = parse_language_constant_arg)]
+        language: Option<String>,
+        /// Geo target (repeatable): criterion ID or resource name (e.g. 2392 or geoTargetConstants/2392). 2392 = Japan.
+        #[arg(long = "geo", value_parser = parse_geo_target_constant_arg)]
+        geo_targets: Vec<String>,
+        /// Network to estimate for
+        #[arg(long, value_enum, default_value_t = keyword::KeywordPlanNetwork::GoogleSearch)]
+        network: keyword::KeywordPlanNetwork,
+        /// Include adult keywords
+        #[arg(long)]
+        include_adult: bool,
+        /// Maximum number of ideas to return (sorted by avg monthly searches desc)
+        #[arg(short, long, default_value_t = 100)]
+        limit: u32,
+        /// Print the raw API response (single page) instead of normalized rows
+        #[arg(long)]
+        raw: bool,
     },
     /// Manage persistent config (developer-token, login-customer-id)
     Config {
@@ -272,6 +303,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             } => run_ad_status(&target, &ad_group_id, &ad_id, status, validate_only).await,
         },
         Some(Command::Creatives { target, limit }) => run_creatives(&target, limit).await,
+        Some(Command::KeywordIdeas {
+            target,
+            keywords,
+            url,
+            language,
+            geo_targets,
+            network,
+            include_adult,
+            limit,
+            raw,
+        }) => {
+            run_keyword_ideas(
+                &target,
+                &keywords,
+                url.as_deref(),
+                language.as_deref(),
+                &geo_targets,
+                network,
+                include_adult,
+                limit,
+                raw,
+            )
+            .await
+        }
         Some(Command::Mutate {
             target,
             service,
@@ -666,14 +721,22 @@ async fn run_doctor() -> Result<(), Box<dyn std::error::Error>> {
             "env set but empty (ignored)",
         ),
         Ok(v) => match ids::normalize_customer_id(&v, "GOOGLE_ADS_LOGIN_CUSTOMER_ID") {
-            Ok(id) => doctor_line(DoctorStatus::Ok, "login customer id", &format!("env ({id})")),
+            Ok(id) => doctor_line(
+                DoctorStatus::Ok,
+                "login customer id",
+                &format!("env ({id})"),
+            ),
             Err(err) => {
                 has_fail = true;
                 doctor_line(DoctorStatus::Fail, "login customer id", &err.to_string());
             }
         },
         Err(_) => match profile::load_login_customer_id() {
-            Ok(Some(id)) => doctor_line(DoctorStatus::Ok, "login customer id", &format!("profile ({id})")),
+            Ok(Some(id)) => doctor_line(
+                DoctorStatus::Ok,
+                "login customer id",
+                &format!("profile ({id})"),
+            ),
             _ => doctor_line(
                 DoctorStatus::Warn,
                 "login customer id",
@@ -983,12 +1046,21 @@ fn run_config(command: ConfigCommand) -> Result<(), Box<dyn std::error::Error>> 
             let login_id = profile::load_login_customer_id()?;
             let customer_id = profile::load_customer_id()?;
 
-            println!("developer-token:    {}", match &dev_token {
-                Some(t) => mask_secret(t),
-                None => "(not set)".to_owned(),
-            });
-            println!("login-customer-id:  {}", login_id.as_deref().unwrap_or("(not set)"));
-            println!("customer-id:        {}", customer_id.as_deref().unwrap_or("(not set)"));
+            println!(
+                "developer-token:    {}",
+                match &dev_token {
+                    Some(t) => mask_secret(t),
+                    None => "(not set)".to_owned(),
+                }
+            );
+            println!(
+                "login-customer-id:  {}",
+                login_id.as_deref().unwrap_or("(not set)")
+            );
+            println!(
+                "customer-id:        {}",
+                customer_id.as_deref().unwrap_or("(not set)")
+            );
         }
     }
     Ok(())
@@ -1092,6 +1164,48 @@ async fn run_creatives(target: &TargetArgs, limit: u32) -> Result<(), Box<dyn st
     );
 
     run_gaql_query(&client, &customer_id, &query).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_keyword_ideas(
+    target: &TargetArgs,
+    keywords: &[String],
+    url: Option<&str>,
+    language: Option<&str>,
+    geo_targets: &[String],
+    network: keyword::KeywordPlanNetwork,
+    include_adult: bool,
+    limit: u32,
+    raw: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let customer_id = resolve_customer_id(target)?;
+    let client = client_for_target(target).await?;
+
+    let request = keyword::KeywordIdeasRequest {
+        keywords,
+        url,
+        language,
+        geo_targets,
+        network,
+        include_adult,
+        limit: limit as usize,
+    };
+
+    if raw {
+        let payload = keyword::raw_payload(&request)?;
+        let response = client.generate_keyword_ideas(&customer_id, payload).await?;
+        println!("{}", serde_json::to_string_pretty(&response)?);
+        return Ok(());
+    }
+
+    let rows = keyword::generate(&client, &customer_id, &request).await?;
+    if rows.is_empty() {
+        println!("No keyword ideas found.");
+    } else {
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+    }
+
+    Ok(())
 }
 
 async fn run_campaign_status(
@@ -1274,6 +1388,14 @@ fn parse_resource_id_arg(value: &str) -> Result<String, String> {
     }
 
     Ok(trimmed.to_owned())
+}
+
+fn parse_language_constant_arg(value: &str) -> Result<String, String> {
+    keyword::normalize_language_constant(value)
+}
+
+fn parse_geo_target_constant_arg(value: &str) -> Result<String, String> {
+    keyword::normalize_geo_target_constant(value)
 }
 
 fn parse_mutate_service_arg(value: &str) -> Result<String, String> {

@@ -132,10 +132,11 @@ Commands:
   search     Execute a GAQL query
   campaign   Campaign operations (list / status)
   adgroup    Ad group operations (list / status)
-  ad         Ad operations (list / status)
-  creatives  List ad creatives (headlines, descriptions, URLs)
-  mutate     Execute arbitrary mutate requests (create/update/delete)
-  config     Manage persistent config (developer-token, login-customer-id)
+  ad             Ad operations (list / status)
+  creatives      List ad creatives (headlines, descriptions, URLs)
+  keyword-ideas  Generate keyword ideas with search volume (Keyword Planner)
+  mutate         Execute arbitrary mutate requests (create/update/delete)
+  config         Manage persistent config (developer-token, login-customer-id)
 ```
 
 ### customers
@@ -244,6 +245,42 @@ gads mutate \
   --validate-only
 ```
 
+### keyword-ideas
+
+Calls `customers/{customer_id}:generateKeywordIdeas` (Keyword Planner). Returns
+keyword ideas with average monthly searches, competition, and top-of-page bid
+ranges, sorted by search volume (descending). Bid values are in micros
+(1,000,000 micros = one currency unit).
+
+Seeds: pass `--keyword` (repeatable) and/or `--url`. They can be combined.
+Targeting constants accept either a numeric criterion ID or a full resource name
+(`1005` or `languageConstants/1005`). Common constants: 1005 = Japanese,
+1000 = English, 2392 = Japan, 2840 = United States.
+
+```bash
+# Seed keywords, Japanese / Japan
+gads keyword-ideas \
+  --customer-id 1234567890 \
+  --keyword "AI動画生成" --keyword "動画編集 AI" \
+  --language 1005 \
+  --geo 2392 \
+  --limit 50
+
+# Seed from a landing page URL
+gads keyword-ideas -c 1234567890 --url https://example.com/product --language 1000 --geo 2840
+
+# Include Search + partners network, dump the raw API response
+gads keyword-ideas -c 1234567890 --keyword "running shoes" \
+  --network google-search-and-partners --raw
+```
+
+Output is a JSON array. Pipe to `jq`:
+
+```bash
+gads keyword-ideas -c 1234567890 --keyword "ai video" --language 1000 --geo 2840 \
+  | jq '.[] | {text, avg_monthly_searches}'
+```
+
 ## MCP Server Usage
 
 ### Claude Desktop / Claude Code
@@ -267,6 +304,7 @@ gads mutate \
 | Tool | Description |
 |------|-------------|
 | `search` | Execute GAQL queries against Google Ads. Includes embedded field reference for all v21 resources |
+| `generate_keyword_ideas` | Keyword Planner: keyword ideas with search volume, competition, and bid ranges from seed keywords and/or a URL |
 | `list_accessible_customers` | List customer IDs accessible by the authenticated user |
 
 ## Architecture
@@ -278,7 +316,8 @@ src/
   client.rs    — Google Ads REST API client
   auth.rs      — ADC token acquisition via gcp_auth
   query.rs     — GAQL query builder
-  format.rs    — searchStream response flattening
+  keyword.rs   — Keyword Planner request building + pagination (generateKeywordIdeas)
+  format.rs    — searchStream / keyword-idea response flattening
   error.rs     — Unified error type
   gaql_resources.json — GAQL v21 field reference (compile-time embed)
 ```

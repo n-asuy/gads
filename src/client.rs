@@ -7,7 +7,7 @@ use crate::error::GoogleAdsError;
 use crate::ids;
 use crate::profile;
 
-const API_VERSION: &str = "v21";
+const API_VERSION: &str = "v25";
 const BASE_URL: &str = "https://googleads.googleapis.com";
 
 #[derive(Clone)]
@@ -97,6 +97,42 @@ impl GoogleAdsClient {
         let customer_id = ids::normalize_customer_id(customer_id, "customer_id")?;
         let service = normalize_mutate_service(service)?;
         let url = format!("{BASE_URL}/{API_VERSION}/customers/{customer_id}/{service}:mutate");
+
+        let token = self.auth.token().await?;
+
+        let mut request = self
+            .http
+            .post(&url)
+            .header("developer-token", &self.developer_token)
+            .bearer_auth(&token)
+            .json(&payload);
+
+        if let Some(ref login_id) = self.login_customer_id {
+            request = request.header("login-customer-id", login_id);
+        }
+        if let Some(ref quota_project_id) = self.quota_project_id {
+            request = request.header("x-goog-user-project", quota_project_id);
+        }
+
+        let response = request.send().await?;
+        let status = response.status();
+
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(GoogleAdsError::api(status.as_u16(), body));
+        }
+
+        let json: Value = response.json().await?;
+        Ok(json)
+    }
+
+    pub async fn generate_keyword_ideas(
+        &self,
+        customer_id: &str,
+        payload: Value,
+    ) -> Result<Value, GoogleAdsError> {
+        let customer_id = ids::normalize_customer_id(customer_id, "customer_id")?;
+        let url = format!("{BASE_URL}/{API_VERSION}/customers/{customer_id}:generateKeywordIdeas");
 
         let token = self.auth.token().await?;
 
